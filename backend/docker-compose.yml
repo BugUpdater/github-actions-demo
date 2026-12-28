@@ -1,0 +1,21 @@
+# github-actions-demo 后端
+#
+# 用法：
+#   docker compose up -d --build backend
+#
+# 说明：
+#   - 部署由 GitHub Actions 自动完成（.github/workflows/deploy.yml）
+#   - 镜像 tag 通过环境变量 BACKEND_TAG 指定，未设置则回退 latest
+#   - 只监听宿主机 127.0.0.1:8000，对外由 nginx 反代（/api/、/healthz）
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gha-demo-backend:${BACKEND_TAG:-latest}
+    container_name: gha-demo-backend
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:8000:8000"

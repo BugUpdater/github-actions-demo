@@ -1,0 +1,543 @@
+name: Deploy Production
+
+# —— production 部署 ——
+# 1. push 到 release/v* 分支 → 自动部署 backend + frontend
+# 2. workflow_dispatch → 可手动选择只发 backend / 只发 frontend / 两者都发，可指定 tag
+#
+# 为什么不用 main 触发：main 是开发主干，随时会合入未验证完的改动；
+# 生产发布统一走 release/v* 分支，分支名即版本号（release/v1.2.3 → v1.2.3）。
+#
+# 配置来源（全部取自 environment: production，不读仓库级配置）：
+#   Variables: PROJECT_DIR（必填）、KEEP_IMAGES / KEEP_RELEASES（可选）、
+#              BACKEND_PUBLIC_URL / FRONTEND_PUBLIC_URL（可选，端到端探活）
+#   Secrets:   SSH_HOST / SSH_USER / SSH_PRIVATE_KEY、SSH_PORT（可选）
+#
+# 远端逻辑统一抽取到 .github/scripts/remote-*.sh，通过 `ssh deploy-target ... bash -s`
+# 传入执行（不落盘到服务器）；部署结论写入 $GITHUB_STEP_SUMMARY。
+# 任一组件的健康检查不通过时，自动回滚到上一个健康版本。
+# 部署与打 tag 全部成功后，自动把 release 分支合入 main 并删除远程 release 分支。
+on:
+  push:
+    branches:
+      - 'release/v*'
+  workflow_dispatch:
+    inputs:
+      component:
+        description: '部署组件'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - backend
+          - frontend
+      tag:
+        description: '版本 tag（留空则 release/v* 分支取分支名，否则用 v1.0.<run_number>）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+# 同一分支串行部署，避免手动 + 自动触发并发冲突
+concurrency:
+  group: deploy-production-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ==========================================================================
+  # 版本号守卫：禁止同一个版本号被不同 commit 重复部署。
+  # 若 <version> 这个 git tag 已存在且指向的 commit ≠ 当前 github.sha，则失败，
+  # 提示新建 release 分支并递增版本号；tag 不存在或指向同一 commit（重跑）则放行。
+  # 保证：一个版本号 = 一个不可变构建，回滚与追溯始终准确。
+  # ==========================================================================
+  guard:
+    name: 🛡️ 版本号校验
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码（含全部 tag）
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: 计算版本号
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: bash .github/scripts/resolve-version.sh
+
+      - name: 校验版本号是否已被占用
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # 拉取远端最新 tag（可能由上一次成功部署的 create-tags 写入）
+          git fetch --tags --force origin >/dev/null 2>&1 || true
+
+          TAG_SHA="$(git rev-parse -q --verify "refs/tags/${VERSION}^{commit}" || true)"
+          if [ -z "${TAG_SHA}" ]; then
+            echo "✓ 版本 ${VERSION} 尚未发布，允许部署"
+            exit 0
+          fi
+
+          if [ "${TAG_SHA}" = "${CURRENT_SHA}" ]; then
+            echo "✓ 版本 ${VERSION} 已存在且指向当前 commit（${CURRENT_SHA:0:7}），允许重跑"
+            exit 0
+          fi
+
+          echo "::error::版本 ${VERSION} 已存在，指向 commit ${TAG_SHA:0:7}，与当前 commit ${CURRENT_SHA:0:7} 不同。"
+          echo "::error::禁止同一版本号重复部署。请新建 release 分支并递增版本号（如 release/v1.2.4），或手动删除已有 tag 后重试。"
+          exit 1
+
+  # ==========================================================================
+  # 后端部署：上传源码 → docker compose up -d --build backend → 健康检查 → 激活
+  # 镜像带版本号 tag 保留在服务器本地，保留最近 KEEP_IMAGES 个方便回滚
+  # 健康检查不通过 → 自动回滚到上一个健康版本（.deploy-state 记录）
+  # ==========================================================================
+  backend:
+    name: 🐳 后端部署（production）
+    needs: guard
+    environment: production
+    # 部署目录与保留数量全部来自 environment: production 的 Variables
+    env:
+      PROJECT_DIR: ${{ vars.PROJECT_DIR }}
+      KEEP_IMAGES: ${{ vars.KEEP_IMAGES || '10' }}
+    # push 事件跑 both；workflow_dispatch 时跳过单独 frontend 场景
+    if: >-
+      github.event_name == 'push'
+      || github.event.inputs.component != 'frontend'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v7
+
+      - name: 计算版本号
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: bash .github/scripts/resolve-version.sh
+
+      - name: 校验环境变量
+        run: |
+          set -euo pipefail
+          : "${PROJECT_DIR:?请在 production 环境 Variables 配置 PROJECT_DIR（服务器上的部署根目录）}"
+          echo "部署根目录: ${PROJECT_DIR}"
+
+      - name: 配置 SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: bash .github/scripts/setup-ssh.sh
+
+      - name: 打包并上传后端文件
+        id: upload
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          TARBALL="backend-deploy-${VERSION}.tgz"
+          tar -czf "$TARBALL" -C backend .
+          ls -lh "$TARBALL"
+          scp -q "$TARBALL" "deploy-target:/tmp/${TARBALL}"
+          echo "tarball=/tmp/${TARBALL}" >> "$GITHUB_OUTPUT"
+
+      - name: 部署后端
+        id: deploy
+        env:
+          BACKEND_TAG: backend-${{ steps.meta.outputs.version }}
+          TARBALL: ${{ steps.upload.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          ssh deploy-target env \
+            "PROJECT_DIR=${PROJECT_DIR}/backend" \
+            "BACKEND_TAG=${BACKEND_TAG}" \
+            "TARBALL=${TARBALL}" \
+            bash -s < .github/scripts/remote-backend-deploy.sh | tee backend-deploy.log
+
+      - name: 后端健康检查
+        id: health
+        env:
+          BACKEND_PUBLIC_URL: ${{ vars.BACKEND_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          {
+            ssh deploy-target env \
+              "HEALTH_URL=http://127.0.0.1:8000/healthz" \
+              "RETRIES=20" \
+              "INTERVAL=3" \
+              bash -s < .github/scripts/remote-healthcheck.sh
+
+            if [ -n "${BACKEND_PUBLIC_URL:-}" ]; then
+              echo "==> 端到端探活: ${BACKEND_PUBLIC_URL%/}/healthz"
+              curl -fsS --max-time 10 -o /dev/null "${BACKEND_PUBLIC_URL%/}/healthz"
+              echo "✓ 端到端探活通过"
+            else
+              echo "==> 未配置 BACKEND_PUBLIC_URL，跳过端到端探活"
+            fi
+          } 2>&1 | tee backend-health.log
+
+      - name: 激活后端版本
+        id: activate
+        if: steps.health.outcome == 'success'
+        env:
+          BACKEND_TAG: backend-${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ssh deploy-target env \
+            "PROJECT_DIR=${PROJECT_DIR}/backend" \
+            "BACKEND_TAG=${BACKEND_TAG}" \
+            "COMMIT_SHA=${COMMIT_SHA}" \
+            "KEEP_IMAGES=${KEEP_IMAGES}" \
+            bash -s < .github/scripts/remote-backend-activate.sh | tee backend-activate.log
+
+      - name: 健康检查失败，自动回滚
+        id: rollback
+        # 仅当健康检查明确失败时回滚；构建/上传失败的场景没有可回滚的新版本
+        if: failure() && steps.health.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          echo "::warning::后端健康检查未通过，自动回滚到上一个健康版本"
+          ssh deploy-target env \
+            "PROJECT_DIR=${PROJECT_DIR}/backend" \
+            "USE_LAST_HEALTHY=1" \
+            bash -s < .github/scripts/remote-backend-rollback.sh | tee backend-rollback.log
+
+      - name: 写入部署摘要
+        if: always()
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          HEALTH_OUTCOME: ${{ steps.health.outcome }}
+          ACTIVATE_OUTCOME: ${{ steps.activate.outcome }}
+          ROLLBACK_OUTCOME: ${{ steps.rollback.outcome }}
+          COMMIT_SHA: ${{ github.sha }}
+          BACKEND_PUBLIC_URL: ${{ vars.BACKEND_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/summary.sh ]; then
+            echo "未找到 .github/scripts/summary.sh（代码未拉取成功），跳过摘要"
+            exit 0
+          fi
+          if [ "${DEPLOY_OUTCOME}" != "success" ]; then
+            RESULT="failed"
+          elif [ "${HEALTH_OUTCOME}" != "success" ]; then
+            if [ "${ROLLBACK_OUTCOME}" = "success" ]; then RESULT="rolled_back"; else RESULT="failed"; fi
+          elif [ "${ACTIVATE_OUTCOME}" != "success" ]; then
+            RESULT="failed"
+          else
+            RESULT="success"
+          fi
+
+          bash .github/scripts/summary.sh \
+            --title "🐳 后端部署（production）" \
+            --result "${RESULT}" \
+            --field "版本=gha-demo-backend:${VERSION:-unknown}" \
+            --field "commit=${COMMIT_SHA:0:7}" \
+            --field "容器=gha-demo-backend（production 主机 127.0.0.1:8000，由 nginx 反代）" \
+            --field "E2E=${BACKEND_PUBLIC_URL:-未配置 BACKEND_PUBLIC_URL（已跳过）}" \
+            --log backend-deploy.log \
+            --log backend-health.log \
+            --log backend-activate.log \
+            --log backend-rollback.log
+
+  # ==========================================================================
+  # 前端部署：pnpm build → 上传 tar 包 → 解包到版本目录 → 原子切换软链接
+  # 保留最近 KEEP_RELEASES 个版本目录，软链接 ${PROJECT_DIR}/current 指向当前版本
+  # 健康检查读 Variables 的 FRONTEND_PUBLIC_URL；未配置则跳过
+  # 探活不通过 → 自动回滚到上一个版本
+  # ==========================================================================
+  frontend:
+    name: 🎨 前端部署（production）
+    needs: guard
+    environment: production
+    env:
+      PROJECT_DIR: ${{ vars.PROJECT_DIR }}
+      KEEP_RELEASES: ${{ vars.KEEP_RELEASES || '10' }}
+    if: >-
+      github.event_name == 'push'
+      || github.event.inputs.component != 'backend'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v7
+
+      - name: 计算版本号
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: bash .github/scripts/resolve-version.sh
+
+      - name: 校验环境变量
+        run: |
+          set -euo pipefail
+          : "${PROJECT_DIR:?请在 production 环境 Variables 配置 PROJECT_DIR（服务器上的部署根目录）}"
+          echo "部署根目录: ${PROJECT_DIR}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装依赖 + 构建
+        working-directory: frontend
+        env:
+          # 构建时注入版本号，页面底部会显示当前线上版本，方便确认部署是否生效
+          VITE_BUILD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          echo "==> 构建产物:"
+          ls -la dist/
+
+      - name: 配置 SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: bash .github/scripts/setup-ssh.sh
+
+      - name: 打包并上传前端产物
+        id: upload
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="frontend-dist-${VERSION}.tar.gz"
+          tar -czf "$ARCHIVE" -C frontend/dist .
+          ls -lh "$ARCHIVE"
+          ssh deploy-target "mkdir -p '${PROJECT_DIR}/releases/incoming'"
+          scp -q "$ARCHIVE" "deploy-target:${PROJECT_DIR}/releases/incoming/${ARCHIVE}"
+          echo "archive=${PROJECT_DIR}/releases/incoming/${ARCHIVE}" >> "$GITHUB_OUTPUT"
+
+      - name: 部署前端
+        id: deploy
+        env:
+          FRONTEND_TAG: frontend-${{ steps.meta.outputs.version }}
+          ARCHIVE: ${{ steps.upload.outputs.archive }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ssh deploy-target env \
+            "RELEASES_DIR=${PROJECT_DIR}/releases" \
+            "CURRENT_LINK=${PROJECT_DIR}/current" \
+            "FRONTEND_TAG=${FRONTEND_TAG}" \
+            "ARCHIVE=${ARCHIVE}" \
+            "COMMIT_SHA=${COMMIT_SHA}" \
+            "KEEP_RELEASES=${KEEP_RELEASES}" \
+            bash -s < .github/scripts/remote-frontend-deploy.sh | tee frontend-deploy.log
+
+      - name: 前端健康检查
+        id: health
+        env:
+          FRONTEND_PUBLIC_URL: ${{ vars.FRONTEND_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          {
+            if [ -z "${FRONTEND_PUBLIC_URL:-}" ]; then
+              echo "==> 未配置 FRONTEND_PUBLIC_URL，跳过前端健康检查，视为部署成功"
+              echo "    （nginx 只允许域名访问、IP 直连已禁用，因此不做服务器本机 IP 探活）"
+              exit 0
+            fi
+
+            echo "==> 使用 FRONTEND_PUBLIC_URL 做端到端探活: ${FRONTEND_PUBLIC_URL}"
+            ok=0
+            for i in 1 2 3 4 5; do
+              if curl -fsS --max-time 10 -o /dev/null "$FRONTEND_PUBLIC_URL"; then
+                echo "✓ 健康检查通过（第 ${i} 次）"
+                ok=1
+                break
+              fi
+              echo "第 ${i} 次检查失败，3 秒后重试..."
+              sleep 3
+            done
+            if [ "$ok" != "1" ]; then
+              echo "::error::健康检查失败: ${FRONTEND_PUBLIC_URL}"
+              exit 1
+            fi
+          } 2>&1 | tee frontend-health.log
+
+      - name: 健康检查失败，自动回滚
+        id: rollback
+        if: failure() && steps.health.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          echo "::warning::前端健康检查未通过，自动回滚到上一个版本"
+          ssh deploy-target env \
+            "RELEASES_DIR=${PROJECT_DIR}/releases" \
+            "CURRENT_LINK=${PROJECT_DIR}/current" \
+            bash -s < .github/scripts/remote-frontend-rollback.sh | tee frontend-rollback.log
+
+      - name: 写入部署摘要
+        if: always()
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          HEALTH_OUTCOME: ${{ steps.health.outcome }}
+          ROLLBACK_OUTCOME: ${{ steps.rollback.outcome }}
+          COMMIT_SHA: ${{ github.sha }}
+          FRONTEND_PUBLIC_URL: ${{ vars.FRONTEND_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/summary.sh ]; then
+            echo "未找到 .github/scripts/summary.sh（代码未拉取成功），跳过摘要"
+            exit 0
+          fi
+          if [ "${DEPLOY_OUTCOME}" != "success" ]; then
+            RESULT="failed"
+          elif [ "${HEALTH_OUTCOME}" != "success" ]; then
+            if [ "${ROLLBACK_OUTCOME}" = "success" ]; then RESULT="rolled_back"; else RESULT="failed"; fi
+          else
+            RESULT="success"
+          fi
+
+          bash .github/scripts/summary.sh \
+            --title "🎨 前端部署（production）" \
+            --result "${RESULT}" \
+            --field "版本=frontend-${VERSION:-unknown}" \
+            --field "commit=${COMMIT_SHA:0:7}" \
+            --field "探活=${FRONTEND_PUBLIC_URL:-未配置 FRONTEND_PUBLIC_URL（已跳过）}" \
+            --log frontend-deploy.log \
+            --log frontend-health.log \
+            --log frontend-rollback.log
+
+  # ==========================================================================
+  # 两个组件都部署成功后，自动给 release 分支打 git tag（方便追溯 + 回滚）：
+  #   backend-<version> / frontend-<version> / <version>
+  # ==========================================================================
+  create-tags:
+    name: 🏷️ 创建 Git Tag
+    needs: [backend, frontend]
+    if: always() && needs.backend.result == 'success' && needs.frontend.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref_name }}
+
+      - name: 计算版本号
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: bash .github/scripts/resolve-version.sh
+
+      - name: 打 tag
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          BACKEND_TAG="backend-${VERSION}"
+          FRONTEND_TAG="frontend-${VERSION}"
+
+          # git tag 一次只能打一个，必须逐条创建；git push 才支持多个 refspec
+          git tag -f "$BACKEND_TAG"
+          git tag -f "$FRONTEND_TAG"
+          git tag -f "$VERSION"
+          git push origin -f "$BACKEND_TAG" "$FRONTEND_TAG" "$VERSION"
+
+          bash .github/scripts/summary.sh \
+            --title "🏷️ Git Tag" \
+            --result success \
+            --field "后端=${BACKEND_TAG}" \
+            --field "前端=${FRONTEND_TAG}" \
+            --field "整体=${VERSION}"
+
+  # ==========================================================================
+  # 打 tag 成功后：把 release 分支合入 main，并删除远程 release 分支
+  # 仅在 release/* 分支上执行（手动从 main 等分支触发时自动跳过）
+  # 合并冲突或推送 main 失败时保留 release 分支，便于人工处理；支持安全重跑
+  # ==========================================================================
+  merge-release:
+    name: 🔀 合并 Release → Main
+    needs: create-tags
+    if: >-
+      needs.create-tags.result == 'success'
+      && startsWith(github.ref_name, 'release/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: 合并 release 分支到 main
+        id: merge
+        env:
+          RELEASE_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git fetch origin main
+
+            # 远程 release 分支已不存在（例如重跑已完成的部署）时直接跳过
+            if ! git ls-remote --exit-code --heads origin "${RELEASE_BRANCH}" >/dev/null 2>&1; then
+              echo "远程分支 ${RELEASE_BRANCH} 已不存在，跳过合并"
+              exit 0
+            fi
+
+            git fetch origin "${RELEASE_BRANCH}"
+            git checkout -B main origin/main
+            git merge --no-ff "origin/${RELEASE_BRANCH}" \
+              -m "merge: ${RELEASE_BRANCH} → main"
+            git push origin main
+            echo "✓ ${RELEASE_BRANCH} 已合入 main"
+          } 2>&1 | tee merge-release.log
+
+      - name: 删除远程 release 分支
+        id: cleanup
+        env:
+          RELEASE_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin "${RELEASE_BRANCH}" >/dev/null 2>&1; then
+            git push origin --delete "${RELEASE_BRANCH}"
+            echo "✓ 已删除远程分支 ${RELEASE_BRANCH}"
+          else
+            echo "远程分支 ${RELEASE_BRANCH} 不存在，跳过删除"
+          fi
+
+      - name: 写入合并摘要
+        if: always()
+        env:
+          RELEASE_BRANCH: ${{ github.ref_name }}
+          MERGE_OUTCOME: ${{ steps.merge.outcome }}
+          CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/summary.sh ]; then
+            echo "未找到 .github/scripts/summary.sh（代码未拉取成功），跳过摘要"
+            exit 0
+          fi
+          if [ "${MERGE_OUTCOME}" = "success" ] && [ "${CLEANUP_OUTCOME}" != "failure" ]; then
+            RESULT="success"
+          else
+            RESULT="failed"
+          fi
+
+          bash .github/scripts/summary.sh \
+            --title "🔀 合并 Release → Main" \
+            --result "${RESULT}" \
+            --field "来源=${RELEASE_BRANCH}" \
+            --field "目标=main" \
+            --field "合并=${MERGE_OUTCOME}" \
+            --field "删除远程分支=${CLEANUP_OUTCOME}" \
+            --log merge-release.log

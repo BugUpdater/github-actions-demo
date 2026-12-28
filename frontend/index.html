@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GitHub Actions 自动部署演示</title>
+  </head>
+  <body>
+    <main class="card">
+      <h1>GitHub Actions 自动部署演示</h1>
+      <p class="hint">下面是后端接口 GET /api/hello 返回的内容：</p>
+
+      <section id="result" class="result">
+        <span class="status">加载中...</span>
+      </section>
+
+      <button id="refresh" type="button">重新请求</button>
+
+      <p class="meta">当前页面版本：<code id="build">dev</code></p>
+    </main>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

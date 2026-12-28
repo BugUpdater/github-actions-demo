@@ -1,0 +1,16 @@
+# 依赖与构建产物
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.py[cod]
+
+# 本地环境与日志
+.env
+*.log
+
+# 部署密钥不要入库
+deploy_key
+deploy_key.pub
+
+.DS_Store

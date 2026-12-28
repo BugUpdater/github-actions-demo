@@ -1,0 +1,155 @@
+name: Rollback
+
+# 仅手动触发。选择环境（production / staging）+ 组件 + 可选版本；
+# 不填版本则自动回滚到"当前版本的上一版"；
+# 填 v1.0.3 即可，脚本会按组件自动补成 backend-v1.0.3 / frontend-v1.0.3。
+#
+# 配置来源（全部取自所选 environment，不读仓库级配置）：
+#   Variables: PROJECT_DIR（必填）
+#   Secrets:   SSH_HOST / SSH_USER / SSH_PRIVATE_KEY、SSH_PORT（可选）
+#
+# 远端逻辑复用部署流水线的脚本：.github/scripts/remote-*-rollback.sh，
+# 结果同样写入 $GITHUB_STEP_SUMMARY。
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: '目标环境'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+      component:
+        description: '要回滚的组件'
+        required: true
+        default: 'backend'
+        type: choice
+        options:
+          - backend
+          - frontend
+      target_tag:
+        description: '目标版本（如 v1.0.3 或 backend-v1.0.3 / frontend-v1.0.3），只写 v1.0.3 会自动补前缀；留空自动回滚到上一版'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+# 同一环境同一组件串行回滚，避免并发重复切换
+concurrency:
+  group: rollback-${{ github.event.inputs.environment }}-${{ github.event.inputs.component }}
+  cancel-in-progress: false
+
+jobs:
+  rollback-backend:
+    name: 🐳 回滚后端
+    environment: ${{ inputs.environment }}
+    env:
+      PROJECT_DIR: ${{ vars.PROJECT_DIR }}
+    if: github.event.inputs.component == 'backend'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v7
+
+      - name: 校验环境变量
+        run: |
+          set -euo pipefail
+          : "${PROJECT_DIR:?请在 ${{ inputs.environment }} 环境 Variables 配置 PROJECT_DIR}"
+          echo "回滚环境: ${{ inputs.environment }}（${PROJECT_DIR}）"
+
+      - name: 配置 SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: bash .github/scripts/setup-ssh.sh
+
+      - name: 回滚后端
+        id: rollback
+        env:
+          TARGET_TAG: ${{ github.event.inputs.target_tag }}
+        run: |
+          set -euo pipefail
+          ssh deploy-target env \
+            "PROJECT_DIR=${PROJECT_DIR}/backend" \
+            "TARGET_TAG=${TARGET_TAG}" \
+            bash -s < .github/scripts/remote-backend-rollback.sh | tee rollback-backend.log
+
+      - name: 写入回滚摘要
+        if: always()
+        env:
+          TARGET_TAG: ${{ github.event.inputs.target_tag }}
+          ROLLBACK_OUTCOME: ${{ steps.rollback.outcome }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/summary.sh ]; then
+            echo "未找到 .github/scripts/summary.sh（代码未拉取成功），跳过摘要"
+            exit 0
+          fi
+          if [ "${ROLLBACK_OUTCOME}" = "success" ]; then RESULT="success"; else RESULT="failed"; fi
+
+          bash .github/scripts/summary.sh \
+            --title "🐳 后端回滚（${{ inputs.environment }}）" \
+            --result "${RESULT}" \
+            --field "目标版本=${TARGET_TAG:-自动（上一版）}" \
+            --log rollback-backend.log
+
+  rollback-frontend:
+    name: 🎨 回滚前端
+    environment: ${{ inputs.environment }}
+    env:
+      PROJECT_DIR: ${{ vars.PROJECT_DIR }}
+    if: github.event.inputs.component == 'frontend'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v7
+
+      - name: 校验环境变量
+        run: |
+          set -euo pipefail
+          : "${PROJECT_DIR:?请在 ${{ inputs.environment }} 环境 Variables 配置 PROJECT_DIR}"
+          echo "回滚环境: ${{ inputs.environment }}（${PROJECT_DIR}）"
+
+      - name: 配置 SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: bash .github/scripts/setup-ssh.sh
+
+      - name: 回滚前端
+        id: rollback
+        env:
+          TARGET_TAG: ${{ github.event.inputs.target_tag }}
+        run: |
+          set -euo pipefail
+          ssh deploy-target env \
+            "RELEASES_DIR=${PROJECT_DIR}/releases" \
+            "CURRENT_LINK=${PROJECT_DIR}/current" \
+            "TARGET_TAG=${TARGET_TAG}" \
+            bash -s < .github/scripts/remote-frontend-rollback.sh | tee rollback-frontend.log
+
+      - name: 写入回滚摘要
+        if: always()
+        env:
+          TARGET_TAG: ${{ github.event.inputs.target_tag }}
+          ROLLBACK_OUTCOME: ${{ steps.rollback.outcome }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/summary.sh ]; then
+            echo "未找到 .github/scripts/summary.sh（代码未拉取成功），跳过摘要"
+            exit 0
+          fi
+          if [ "${ROLLBACK_OUTCOME}" = "success" ]; then RESULT="success"; else RESULT="failed"; fi
+
+          bash .github/scripts/summary.sh \
+            --title "🎨 前端回滚（${{ inputs.environment }}）" \
+            --result "${RESULT}" \
+            --field "目标版本=${TARGET_TAG:-自动（上一版）}" \
+            --log rollback-frontend.log

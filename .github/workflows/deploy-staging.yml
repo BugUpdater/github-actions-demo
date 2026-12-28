@@ -1,0 +1,348 @@
+name: Deploy Staging
+
+# —— staging 部署（与生产部署完全独立）——
+# 1. push 到 staging 分支 → 自动部署 backend + frontend
+# 2. workflow_dispatch → 可手动选择只发 backend / 只发 frontend / 两者都发
+#
+# 与 production 的差异：
+# - 触发分支是 staging，不支持手填 tag
+# - 版本标识 = staging-<短 SHA>，镜像 tag / 版本目录同此值（同一 commit 重跑覆盖同一版本）
+# - 独立服务器，配置按 environment: staging 隔离，变量名与 production 完全一致
+# - staging 磁盘通常更小：KEEP_IMAGES / KEEP_RELEASES 默认只留 3 个
+#
+# 配置来源（全部取自 environment: staging，不读仓库级配置）：
+#   Variables: PROJECT_DIR（必填）、KEEP_IMAGES / KEEP_RELEASES（可选）、
+#              BACKEND_PUBLIC_URL / FRONTEND_PUBLIC_URL（可选，端到端探活）
+#   Secrets:   SSH_HOST / SSH_USER / SSH_PRIVATE_KEY、SSH_PORT（可选）
+on:
+  push:
+    branches:
+      - staging
+  workflow_dispatch:
+    inputs:
+      component:
+        description: '部署组件'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - backend
+          - frontend
+
+permissions:
+  contents: read
+
+# staging 串行部署，避免手动 + 自动触发并发
+concurrency:
+  group: deploy-staging-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ==========================================================================
+  # 后端：同步源码 → docker compose up -d --build backend → 健康检查 → 激活
+  # 健康检查失败 → 自动回滚到 staging 上一个健康版本
+  # ==========================================================================
+  backend:
+    name: 🐳 后端部署（staging）
+    environment: staging
+    env:
+      PROJECT_DIR: ${{ vars.PROJECT_DIR }}
+      KEEP_IMAGES: ${{ vars.KEEP_IMAGES || '3' }}
+    if: >-
+      github.event_name == 'push'
+      || github.event.inputs.component != 'frontend'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v7
+
+      - name: 计算版本标识
+        id: meta
+        run: echo "version=staging-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: 校验环境变量
+        run: |
+          set -euo pipefail
+          : "${PROJECT_DIR:?请在 staging 环境 Variables 配置 PROJECT_DIR（staging 主机上的部署根目录）}"
+          echo "部署根目录: ${PROJECT_DIR}"
+
+      - name: 配置 SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: bash .github/scripts/setup-ssh.sh
+
+      - name: 打包并上传后端文件
+        id: upload
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          TARBALL="backend-deploy-${VERSION}.tgz"
+          tar -czf "$TARBALL" -C backend .
+          ls -lh "$TARBALL"
+          scp -q "$TARBALL" "deploy-target:/tmp/${TARBALL}"
+          echo "tarball=/tmp/${TARBALL}" >> "$GITHUB_OUTPUT"
+
+      - name: 部署后端
+        id: deploy
+        env:
+          BACKEND_TAG: backend-${{ steps.meta.outputs.version }}
+          TARBALL: ${{ steps.upload.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          ssh deploy-target env \
+            "PROJECT_DIR=${PROJECT_DIR}/backend" \
+            "BACKEND_TAG=${BACKEND_TAG}" \
+            "TARBALL=${TARBALL}" \
+            bash -s < .github/scripts/remote-backend-deploy.sh | tee backend-deploy.log
+
+      - name: 后端健康检查
+        id: health
+        env:
+          BACKEND_PUBLIC_URL: ${{ vars.BACKEND_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          {
+            ssh deploy-target env \
+              "HEALTH_URL=http://127.0.0.1:8000/healthz" \
+              "RETRIES=20" \
+              "INTERVAL=3" \
+              bash -s < .github/scripts/remote-healthcheck.sh
+
+            if [ -n "${BACKEND_PUBLIC_URL:-}" ]; then
+              echo "==> 端到端探活: ${BACKEND_PUBLIC_URL%/}/healthz"
+              curl -fsS --max-time 10 -o /dev/null "${BACKEND_PUBLIC_URL%/}/healthz"
+              echo "✓ 端到端探活通过"
+            else
+              echo "==> 未配置 BACKEND_PUBLIC_URL，跳过端到端探活"
+            fi
+          } 2>&1 | tee backend-health.log
+
+      - name: 激活后端版本
+        id: activate
+        if: steps.health.outcome == 'success'
+        env:
+          BACKEND_TAG: backend-${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ssh deploy-target env \
+            "PROJECT_DIR=${PROJECT_DIR}/backend" \
+            "BACKEND_TAG=${BACKEND_TAG}" \
+            "COMMIT_SHA=${COMMIT_SHA}" \
+            "KEEP_IMAGES=${KEEP_IMAGES}" \
+            bash -s < .github/scripts/remote-backend-activate.sh | tee backend-activate.log
+
+      - name: 健康检查失败，自动回滚
+        id: rollback
+        if: failure() && steps.health.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          echo "::warning::staging 后端健康检查未通过，自动回滚到上一个健康版本"
+          ssh deploy-target env \
+            "PROJECT_DIR=${PROJECT_DIR}/backend" \
+            "USE_LAST_HEALTHY=1" \
+            bash -s < .github/scripts/remote-backend-rollback.sh | tee backend-rollback.log
+
+      - name: 写入部署摘要
+        if: always()
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          HEALTH_OUTCOME: ${{ steps.health.outcome }}
+          ACTIVATE_OUTCOME: ${{ steps.activate.outcome }}
+          ROLLBACK_OUTCOME: ${{ steps.rollback.outcome }}
+          COMMIT_SHA: ${{ github.sha }}
+          BACKEND_PUBLIC_URL: ${{ vars.BACKEND_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/summary.sh ]; then
+            echo "未找到 .github/scripts/summary.sh（代码未拉取成功），跳过摘要"
+            exit 0
+          fi
+          if [ "${DEPLOY_OUTCOME}" != "success" ]; then
+            RESULT="failed"
+          elif [ "${HEALTH_OUTCOME}" != "success" ]; then
+            if [ "${ROLLBACK_OUTCOME}" = "success" ]; then RESULT="rolled_back"; else RESULT="failed"; fi
+          elif [ "${ACTIVATE_OUTCOME}" != "success" ]; then
+            RESULT="failed"
+          else
+            RESULT="success"
+          fi
+
+          bash .github/scripts/summary.sh \
+            --title "🐳 staging 后端部署" \
+            --result "${RESULT}" \
+            --field "版本=gha-demo-backend:backend-${VERSION:-unknown}" \
+            --field "commit=${COMMIT_SHA:0:7}" \
+            --field "容器=gha-demo-backend（staging 主机 127.0.0.1:8000）" \
+            --field "E2E=${BACKEND_PUBLIC_URL:-未配置 BACKEND_PUBLIC_URL（已跳过）}" \
+            --log backend-deploy.log \
+            --log backend-health.log \
+            --log backend-activate.log \
+            --log backend-rollback.log
+
+  # ==========================================================================
+  # 前端：pnpm build → 上传 tar 包 → 解包到版本目录 → 原子切换软链接
+  # 版本目录 frontend-staging-<sha7>，软链接 ${PROJECT_DIR}/current 指向当前版本
+  # ==========================================================================
+  frontend:
+    name: 🎨 前端部署（staging）
+    environment: staging
+    env:
+      PROJECT_DIR: ${{ vars.PROJECT_DIR }}
+      KEEP_RELEASES: ${{ vars.KEEP_RELEASES || '3' }}
+    if: >-
+      github.event_name == 'push'
+      || github.event.inputs.component != 'backend'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v7
+
+      - name: 计算版本标识
+        id: meta
+        run: echo "version=staging-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: 校验环境变量
+        run: |
+          set -euo pipefail
+          : "${PROJECT_DIR:?请在 staging 环境 Variables 配置 PROJECT_DIR（staging 主机上的部署根目录）}"
+          echo "部署根目录: ${PROJECT_DIR}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: 安装依赖 + 构建
+        working-directory: frontend
+        env:
+          VITE_BUILD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          echo "==> 构建产物:"
+          ls -la dist/
+
+      - name: 配置 SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: bash .github/scripts/setup-ssh.sh
+
+      - name: 打包并上传前端产物
+        id: upload
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="frontend-dist-${VERSION}.tar.gz"
+          tar -czf "$ARCHIVE" -C frontend/dist .
+          ls -lh "$ARCHIVE"
+          ssh deploy-target "mkdir -p '${PROJECT_DIR}/releases/incoming'"
+          scp -q "$ARCHIVE" "deploy-target:${PROJECT_DIR}/releases/incoming/${ARCHIVE}"
+          echo "archive=${PROJECT_DIR}/releases/incoming/${ARCHIVE}" >> "$GITHUB_OUTPUT"
+
+      - name: 部署前端
+        id: deploy
+        env:
+          FRONTEND_TAG: frontend-${{ steps.meta.outputs.version }}
+          ARCHIVE: ${{ steps.upload.outputs.archive }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ssh deploy-target env \
+            "RELEASES_DIR=${PROJECT_DIR}/releases" \
+            "CURRENT_LINK=${PROJECT_DIR}/current" \
+            "FRONTEND_TAG=${FRONTEND_TAG}" \
+            "ARCHIVE=${ARCHIVE}" \
+            "COMMIT_SHA=${COMMIT_SHA}" \
+            "KEEP_RELEASES=${KEEP_RELEASES}" \
+            bash -s < .github/scripts/remote-frontend-deploy.sh | tee frontend-deploy.log
+
+      - name: 前端健康检查
+        id: health
+        env:
+          FRONTEND_PUBLIC_URL: ${{ vars.FRONTEND_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          {
+            if [ -z "${FRONTEND_PUBLIC_URL:-}" ]; then
+              echo "==> 未配置 FRONTEND_PUBLIC_URL，跳过前端健康检查，视为部署成功"
+              exit 0
+            fi
+
+            echo "==> 使用 FRONTEND_PUBLIC_URL 做端到端探活: ${FRONTEND_PUBLIC_URL}"
+            ok=0
+            for i in 1 2 3 4 5; do
+              if curl -fsS --max-time 10 -o /dev/null "$FRONTEND_PUBLIC_URL"; then
+                echo "✓ 健康检查通过（第 ${i} 次）"
+                ok=1
+                break
+              fi
+              echo "第 ${i} 次检查失败，3 秒后重试..."
+              sleep 3
+            done
+            if [ "$ok" != "1" ]; then
+              echo "::error::健康检查失败: ${FRONTEND_PUBLIC_URL}"
+              exit 1
+            fi
+          } 2>&1 | tee frontend-health.log
+
+      - name: 健康检查失败，自动回滚
+        id: rollback
+        if: failure() && steps.health.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          echo "::warning::staging 前端健康检查未通过，自动回滚到上一个版本"
+          ssh deploy-target env \
+            "RELEASES_DIR=${PROJECT_DIR}/releases" \
+            "CURRENT_LINK=${PROJECT_DIR}/current" \
+            bash -s < .github/scripts/remote-frontend-rollback.sh | tee frontend-rollback.log
+
+      - name: 写入部署摘要
+        if: always()
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          HEALTH_OUTCOME: ${{ steps.health.outcome }}
+          ROLLBACK_OUTCOME: ${{ steps.rollback.outcome }}
+          COMMIT_SHA: ${{ github.sha }}
+          FRONTEND_PUBLIC_URL: ${{ vars.FRONTEND_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/summary.sh ]; then
+            echo "未找到 .github/scripts/summary.sh（代码未拉取成功），跳过摘要"
+            exit 0
+          fi
+          if [ "${DEPLOY_OUTCOME}" != "success" ]; then
+            RESULT="failed"
+          elif [ "${HEALTH_OUTCOME}" != "success" ]; then
+            if [ "${ROLLBACK_OUTCOME}" = "success" ]; then RESULT="rolled_back"; else RESULT="failed"; fi
+          else
+            RESULT="success"
+          fi
+
+          bash .github/scripts/summary.sh \
+            --title "🎨 staging 前端部署" \
+            --result "${RESULT}" \
+            --field "版本=frontend-${VERSION:-unknown}" \
+            --field "commit=${COMMIT_SHA:0:7}" \
+            --field "探活=${FRONTEND_PUBLIC_URL:-未配置 FRONTEND_PUBLIC_URL（已跳过）}" \
+            --log frontend-deploy.log \
+            --log frontend-health.log \
+            --log frontend-rollback.log
